@@ -429,6 +429,7 @@ def triage(found, raw, base_url):
     base_url = base_url.rstrip("/")
     proof, facts, port = _obj(raw.get("proof")), _obj(raw.get("facts")), urlsplit(base_url).port
     aside, keep, spots, headers = {"repeats": 0, "tool errors": 0, "false alarms": 0}, [], set(), set()
+    nikto_dupes = {}   # same message, different page: keep the first, count the rest instead of repeating them
     for f in found:
         f, spot = dict(f), _spot(f["where"], base_url)
         if f["check"] == "nikto":
@@ -443,6 +444,11 @@ def triage(found, raw, base_url):
             if spot != "/" and spot in spots:
                 aside["repeats"] += 1
                 continue
+            if f["what"] in nikto_dupes:
+                nikto_dupes[f["what"]] += 1
+                aside["repeats"] += 1
+                continue
+            nikto_dupes[f["what"]] = 0
         elif f["check"] == "paths":
             state, why = proof.get(f["where"][len(base_url):].lstrip("/")) or ("unknown", "")
             if state == "no":
@@ -474,6 +480,10 @@ def triage(found, raw, base_url):
         keep.append(dict(sev="low", check="headers", where=base_url + "/", exposure="", group="info",
                          what=f"{len(headers)} protection header{'s' * (len(headers) > 1)} missing: " + ", ".join(sorted(headers)),
                          fix="Add them in the web-server config"))
+    for f in keep:
+        n = nikto_dupes.get(f["what"])
+        if n:
+            f["what"] += f" (also seen on {n} other page{'s' * (n > 1)})"
     return keep, aside
 
 
