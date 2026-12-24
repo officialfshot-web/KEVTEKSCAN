@@ -6,6 +6,9 @@
 set -u
 ID="${1:?scan id}"; TARGET="${2:?target}"; MODE="${3:-quick}"
 ACTIVE="${4:-no}"   # yes = also run exploit-style Nuclei templates, consented separately
+FAST="${5:-no}"     # yes = this is the user's own test/practice target - skip the public-courtesy
+                    # pacing and run it at lab speed, same as a LAN target. Never implied by the
+                    # target's address; the user ticks it explicitly each time they run a scan.
 HOST="${TARGET%%:*}"; PORT="${TARGET#*:}"; [ "$PORT" = "$TARGET" ] && PORT=""
 JOB="$HOME/scan/jobs/$ID"; mkdir -p "$JOB"
 # Anything that isn't a LAN address runs inside the Mullvad-only namespace, or not at all.
@@ -49,8 +52,13 @@ if ! [[ $HOST =~ ^[0-9.]+$ ]] && [ "$PRIVATE" != 1 ]; then
 fi
 if [ "$MODE" = full ]; then NPORTS="--top-ports 1000 -T4 --min-rate 300 -sV"; NIKTO_T=15m
 else NPORTS="--top-ports 100 -T4 --min-rate 300 -sV"; NIKTO_T=3m; fi
-if [ "$PRIVATE" = 1 ]; then RATE=$([ "$MODE" = full ] && echo 300 || echo 500)
+# SPEED governs pacing/parallelism only; PRIVATE alone still decides the VPN/anonymity routing above.
+SPEED=$([ "$PRIVATE" = 1 ] || [ "$FAST" = yes ] && echo 1 || echo 0)
+if [ "$SPEED" = 1 ]; then RATE=$([ "$MODE" = full ] && echo 300 || echo 500)
 else RATE=$([ "$MODE" = full ] && echo 50 || echo 100); fi
+# nikto and nuclei (below) have their own time budgets, set by MODE alone until now - on a
+# lab-speed target that's the actual long pole, so give both a much shorter leash here too.
+[ "$SPEED" = 1 ] && NIKTO_T=$([ "$MODE" = full ] && echo 4m || echo 45s)
 
 # Word lists: first.txt = files that are serious if exposed; words.txt = the rest, no repeats
 L=/usr/share/seclists/Discovery/Web-Content
@@ -180,7 +188,7 @@ web()   { whatweb --color=never --log-json="$JOB/whatweb.json" "$BASE" >/dev/nul
 ports() { nmap -Pn -sT $NPORTS -oX "$JOB/nmap.xml" "$HOST" >/dev/null 2>&1; }
 weak()  { nikto -h "$BASE" -ask no -nointeractive -maxtime "$NIKTO_T" -Format json -o "$JOB/nikto.json" >/dev/null 2>&1; }
 msf_scan() {  # version/weak-config checks only - never anything under exploit/, no payloads, no brute force
-  [ "$PRIVATE" = 1 ] || return 0
+  [ "$SPEED" = 1 ] || return 0
   command -v msfconsole >/dev/null 2>&1 || return 0
   python3 - "$JOB/nmap.xml" > "$JOB/msf_targets.txt" <<'PY_MSF'
 import sys, xml.etree.ElementTree as ET
@@ -333,15 +341,15 @@ prove
 # Load 3: the heavy tools. My own lab gets them all at once; a public site gets one web tool
 # at a time beside the port check, and nikto is skipped if the site fell over.
 ports &
-if [ "$PRIVATE" = 1 ]; then web & weak & paced &
+if [ "$SPEED" = 1 ]; then web & weak & paced &
 else { web; paced && weak; } & fi
 wait
-msf_scan   # lab-only: version/weak-config checks on the risky ports nmap found above
-# My lab only: if the site went down meanwhile, nikto was talking to nothing for a while, so run it once more
-if [ "$PRIVATE" = 1 ] && ! grep -q '"outages": 0' "$JOB/pace.json" 2>/dev/null; then [ "$MODE" = quick ] && NIKTO_T=60s; weak; fi
+msf_scan   # lab-speed targets only: version/weak-config checks on the risky ports nmap found above
+# Lab-speed targets only: if the site went down meanwhile, nikto was talking to nothing for a while, so run it once more
+if [ "$SPEED" = 1 ] && ! grep -q '"outages": 0' "$JOB/pace.json" 2>/dev/null; then [ "$MODE" = quick ] && NIKTO_T=60s; weak; fi
 grep -q '"gave_up": true' "$JOB/pace.json" 2>/dev/null || prove
 # Known holes and misconfigs. Detection only: nothing intrusive, no brute force, no DoS.
-NUC_T=$([ "$MODE" = full ] && echo 20m || echo 5m)
+NUC_T=$([ "$SPEED" = 1 ] && { [ "$MODE" = full ] && echo 4m || echo 45s; } || { [ "$MODE" = full ] && echo 20m || echo 5m; })
 ETAGS="dos,fuzz,bruteforce,brute-force"; [ "$ACTIVE" = yes ] || ETAGS="intrusive,$ETAGS"
 timeout "$NUC_T" nuclei -u "$BASE" -s low,medium,high,critical -etags "$ETAGS" \
   -rl "$RATE" -duc -ni -or -silent -jle "$JOB/nuclei.jsonl" >/dev/null 2>&1
