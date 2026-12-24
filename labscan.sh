@@ -47,8 +47,8 @@ if ! [[ $HOST =~ ^[0-9.]+$ ]] && [ "$PRIVATE" != 1 ]; then
   { timeout "$SUB_T" subfinder -d "$HOST" -silent -duc 2>/dev/null; echo "$HOST"; } \
     | sort -u | timeout 60s httpx-toolkit -silent -json -duc -nc >"$JOB/subs.json" 2>/dev/null &
 fi
-if [ "$MODE" = full ]; then NPORTS="--top-ports 1000 -sV"; NIKTO_T=15m
-else NPORTS="--top-ports 100 -T4 -sV"; NIKTO_T=3m; fi
+if [ "$MODE" = full ]; then NPORTS="--top-ports 1000 -T4 --min-rate 300 -sV"; NIKTO_T=15m
+else NPORTS="--top-ports 100 -T4 --min-rate 300 -sV"; NIKTO_T=3m; fi
 if [ "$PRIVATE" = 1 ]; then RATE=$([ "$MODE" = full ] && echo 300 || echo 500)
 else RATE=$([ "$MODE" = full ] && echo 50 || echo 100); fi
 
@@ -202,12 +202,17 @@ for p in root.iter("port"):
         print(f"{n}\t{MODS[n]}")
 PY_MSF
   [ -s "$JOB/msf_targets.txt" ] || return 0
-  : > "$JOB/msf.log"
+  # One module per matched port, all at once (each is its own msfconsole process against its
+  # own port, so they don't interfere); each writes its own file, joined back in port order.
+  rm -f "$JOB"/msf_*.part
   while IFS=$'\t' read -r port mod; do
     [ -n "$mod" ] || continue
-    echo "=== $port $mod ===" >> "$JOB/msf.log"
-    timeout 25s msfconsole -q -x "use auxiliary/scanner/$mod; set RHOSTS $HOST; set RPORT $port; set ConnectTimeout 8; run; exit -y" >> "$JOB/msf.log" 2>&1
+    ( echo "=== $port $mod ===" > "$JOB/msf_$port.part"
+      timeout 25s msfconsole -q -x "use auxiliary/scanner/$mod; set RHOSTS $HOST; set RPORT $port; set ConnectTimeout 8; run; exit -y" >> "$JOB/msf_$port.part" 2>&1 ) &
   done < "$JOB/msf_targets.txt"
+  wait
+  cat "$JOB"/msf_*.part > "$JOB/msf.log" 2>/dev/null   # order doesn't matter - parser keys off the "=== port mod ===" markers
+  rm -f "$JOB"/msf_*.part
 }
 
 # Load 1: what the site says about itself. A handful of ordinary requests, redirects not followed.
@@ -445,12 +450,16 @@ fi
 
 EXP_T=$([ "$MODE" = full ] && echo 6m || echo 90s)
 python3 -c "import json; d=json.load(open('$JOB/exploit_targets.json')); print(chr(10).join(d['urls'][:2]))" 2>/dev/null > "$JOB/exploit_urls.txt"
+# sqlmap and dalfox on a given URL don't touch each other's state, and different URLs are
+# independent targets - so every check below fires at once instead of one at a time, and we
+# only wait once at the very end. Each gets its own file (same shared log, written at once,
+# would interleave mid-line); joined back together after, same as msf_scan above.
 i=0
 while IFS= read -r u && [ -n "$u" ] && [ $i -lt 2 ]; do
   i=$((i+1))
-  timeout "$EXP_T" sqlmap -u "$u" --batch --level=1 --risk=1 --technique=BEU --timeout=10 --retries=1 --threads=1 \
-    --disable-coloring --flush-session --output-dir="$JOB/sqlmap" >> "$JOB/sqlmap.log" 2>&1
-  timeout 60s dalfox url "$u" --no-color --silence -f json -o "$JOB/dalfox_$i.json" >/dev/null 2>&1
+  ( timeout "$EXP_T" sqlmap -u "$u" --batch --level=1 --risk=1 --technique=BEU --timeout=10 --retries=1 --threads=1 \
+      --disable-coloring --flush-session --output-dir="$JOB/sqlmap" > "$JOB/sqlmap_u$i.part" 2>&1 ) &
+  ( timeout 60s dalfox url "$u" --no-color --silence -f json -o "$JOB/dalfox_$i.json" >/dev/null 2>&1 ) &
 done < "$JOB/exploit_urls.txt"
 
 # Same two checks, but for API calls caught by the headless crawl - JSON/form bodies on
@@ -464,10 +473,12 @@ for a in d.get('apis') or []:
 j=0
 while IFS=$'\t' read -r m u b && [ -n "$u" ] && [ $j -lt 2 ]; do
   j=$((j+1))
-  timeout "$EXP_T" sqlmap -u "$u" --data="$b" --batch --level=1 --risk=1 --technique=BEU --timeout=10 --retries=1 --threads=1 \
-    --disable-coloring --flush-session --output-dir="$JOB/sqlmap" >> "$JOB/sqlmap.log" 2>&1
-  timeout 60s dalfox url "$u" -d "$b" -X "$m" --no-color --silence -f json -o "$JOB/dalfox_api$j.json" >/dev/null 2>&1
+  ( timeout "$EXP_T" sqlmap -u "$u" --data="$b" --batch --level=1 --risk=1 --technique=BEU --timeout=10 --retries=1 --threads=1 \
+      --disable-coloring --flush-session --output-dir="$JOB/sqlmap" > "$JOB/sqlmap_a$j.part" 2>&1 ) &
+  ( timeout 60s dalfox url "$u" -d "$b" -X "$m" --no-color --silence -f json -o "$JOB/dalfox_api$j.json" >/dev/null 2>&1 ) &
 done < "$JOB/exploit_apis.txt"
+wait
+cat "$JOB"/sqlmap_*.part > "$JOB/sqlmap.log" 2>/dev/null; rm -f "$JOB"/sqlmap_*.part
 cat "$JOB"/dalfox_*.json 2>/dev/null > "$JOB/dalfox.json"
 
 JWT=$(python3 -c "import json; d=json.load(open('$JOB/exploit_targets.json')); print(d['jwts'][0] if d['jwts'] else '')" 2>/dev/null)
