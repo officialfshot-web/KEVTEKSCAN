@@ -506,6 +506,44 @@ def parse_all(raw: dict, host: str, base_url: str):
     return triage(f, raw, base_url)[0]
 
 
+def next_steps(found, raw, mode, active, fast):
+    """Plain-English suggestions for what to try next - never acted on automatically, just
+    shown. Deterministic rules over what ran and what it found; no AI, no guessing at the
+    target's own security posture beyond what the data here actually shows."""
+    out = []
+    locked = [f for f in found if f["check"] in ("paths",) and re.search(r"protected|locked", f["what"], re.I)]
+    if locked and not fast:
+        out.append("Some areas came back locked/protected, but the default-login check didn't run "
+                    "(it only runs with the practice-target box checked). Check that box and re-scan "
+                    "to try a short list of common logins against anything that issues a real login "
+                    "prompt.")
+    elif locked and fast and "creds" not in raw:
+        out.append("The default-login check did run, but none of the locked areas found actually "
+                    "issued a real login prompt (HTTP 401) for it to try - they're just blocked pages. "
+                    "Nothing more to try there automatically; a manual look is the next step if one matters.")
+    elif locked and fast and "creds" in raw and not any(f["check"] == "creds" for f in found):
+        out.append("The default-login check ran against a real login prompt and none of the 8 "
+                    "common logins worked. That rules out the obvious ones, not a full login attempt "
+                    "- worth a manual look at the login form itself if this area matters.")
+    if "exploit_targets" not in raw and raw.get("sqlmap") is None and raw.get("dalfox") is None:
+        pass  # nothing crawled to test - covered by the mode suggestion below if relevant
+    if mode == "quick":
+        out.append("This was a quick scan (shallower port list, shorter crawl, fewer templates). "
+                    "A full scan covers more ports and spends longer finding injectable URLs.")
+    if not active:
+        out.append("Exploit-style Nuclei templates were skipped (the \"also test for exploitable "
+                    "issues\" box wasn't checked). Checking it tries more of what it found instead "
+                    "of only reporting it.")
+    open_ports = [f for f in found if f["check"] == "ports" and f["sev"] != "low"]
+    if open_ports and "msf" not in raw:
+        out.append("Risky-looking ports turned up but the Metasploit version checks didn't run "
+                    "(lab-speed targets only). If this is one of yours, re-scan with the "
+                    "practice-target box checked.")
+    if not out:
+        out.append("Nothing obvious left to try from what this scan covered.")
+    return out
+
+
 def profile(raw: dict, host: str, base_url: str):
     """What the target IS, built from recon output: address, hosting, response,
     software, open ports, TLS names. Context for the report, not findings."""
