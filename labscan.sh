@@ -223,6 +223,45 @@ PY_MSF
   rm -f "$JOB"/msf_*.part
 }
 
+creds_scan() {  # a short, fixed list of well-known default logins against anything that
+                 # actually challenged for HTTP Basic Auth (401) - lab/practice targets only,
+                 # same gate as msf_scan. Not a brute-force engine: 8 pairs, one request each,
+                 # stops at the first hit per path. Form-based logins aren't attempted - too
+                 # fragile to automate safely without knowing the form's own field names.
+  [ "$SPEED" = 1 ] || return 0
+  python3 - "$JOB" "$BASE" > "$JOB/creds_targets.txt" <<'PY_CREDS'
+import json, sys
+from urllib.parse import urljoin
+job, base = sys.argv[1], sys.argv[2]
+seen = set()
+for fn in ("ffuf0.json", "ffuf.json", "ffuf1.json"):
+    try:
+        d = json.load(open(f"{job}/{fn}"))
+    except Exception:
+        continue
+    for r in d.get("results") or []:
+        if r.get("status") == 401:
+            u = urljoin(base + "/", (r.get("input") or {}).get("FUZZ", "").lstrip("/"))
+            if u not in seen:
+                seen.add(u)
+                print(u)
+PY_CREDS
+  [ -s "$JOB/creds_targets.txt" ] || return 0
+  : > "$JOB/creds.log"
+  PAIRS="admin:admin admin:password admin:1234 admin: root:root root:toor guest:guest test:test"
+  while IFS= read -r u && [ -n "$u" ]; do
+    echo "=== $u ===" >> "$JOB/creds.log"
+    for pair in $PAIRS; do
+      user="${pair%%:*}"; pass="${pair#*:}"
+      code=$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 8 -u "$user:$pass" "$u")
+      if [ "$code" = 200 ]; then
+        echo "[+] $user:$pass worked (HTTP $code)" >> "$JOB/creds.log"
+        break
+      fi
+    done
+  done < "$JOB/creds_targets.txt"
+}
+
 # Load 1: what the site says about itself. A handful of ordinary requests, redirects not followed.
 printf '%s\n' "$HOST${PORT:+:$PORT}" > "$JOB/hosts.txt"
 httpx-toolkit -u "$BASE" -json -silent -duc -nc -td -title -sc -server -timeout 10 > "$JOB/httpx.json" 2>/dev/null &
@@ -345,6 +384,7 @@ if [ "$SPEED" = 1 ]; then web & weak & paced &
 else { web; paced && weak; } & fi
 wait
 msf_scan   # lab-speed targets only: version/weak-config checks on the risky ports nmap found above
+creds_scan # lab-speed targets only: short default-login list against anything that challenged for HTTP auth
 # Lab-speed targets only: if the site went down meanwhile, nikto was talking to nothing for a while, so run it once more
 if [ "$SPEED" = 1 ] && ! grep -q '"outages": 0' "$JOB/pace.json" 2>/dev/null; then [ "$MODE" = quick ] && NIKTO_T=60s; weak; fi
 grep -q '"gave_up": true' "$JOB/pace.json" 2>/dev/null || prove

@@ -175,6 +175,29 @@ def parse_msf(log_text, host):
     return out
 
 
+def parse_creds(log_text, base_url):
+    """log_text is our own labscan.sh output: blocks starting with '=== <url> ===' then one
+    '[+] user:pass worked' line if a default login was found. Confirmed by a real 200 from
+    the server with those credentials, not a guess."""
+    out, seen = [], set()
+    url = None
+    for line in (log_text or "").splitlines():
+        m = re.match(r"=== (\S+) ===", line)
+        if m:
+            url = m.group(1)
+            continue
+        m2 = re.match(r"\[\+\]\s+(\S+):(\S*)\s+worked", line)
+        if not m2 or not url or url in seen:
+            continue
+        seen.add(url)
+        user, pw = m2.group(1), m2.group(2)
+        out.append(dict(sev="critical", check="creds", where=url, exposure="unauth",
+                        what=f"Default login still works: {user}:{pw or '(blank)'}"[:160],
+                        proof=f"Logged in with {user}:{pw or '(blank)'}",
+                        fix="Change this password immediately; it's a well-known default"))
+    return out
+
+
 def parse_dalfox(json_text, base_url):
     # dalfox -f json writes one JSON object per run ({"findings":[...], "meta":{...}});
     # the scan concatenates one such object per target, so read however many are present.
@@ -478,6 +501,8 @@ def parse_all(raw: dict, host: str, base_url: str):
         f += parse_wpscan(raw["wpscan"], base_url)
     if "msf" in raw:
         f += parse_msf(raw["msf"], host)
+    if "creds" in raw:
+        f += parse_creds(raw["creds"], base_url)
     return triage(f, raw, base_url)[0]
 
 
