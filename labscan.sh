@@ -179,6 +179,36 @@ PY
 web()   { whatweb --color=never --log-json="$JOB/whatweb.json" "$BASE" >/dev/null 2>&1; }
 ports() { nmap -Pn -sT $NPORTS -oX "$JOB/nmap.xml" "$HOST" >/dev/null 2>&1; }
 weak()  { nikto -h "$BASE" -ask no -nointeractive -maxtime "$NIKTO_T" -Format json -o "$JOB/nikto.json" >/dev/null 2>&1; }
+msf_scan() {  # version/weak-config checks only - never anything under exploit/, no payloads, no brute force
+  [ "$PRIVATE" = 1 ] || return 0
+  command -v msfconsole >/dev/null 2>&1 || return 0
+  python3 - "$JOB/nmap.xml" > "$JOB/msf_targets.txt" <<'PY_MSF'
+import sys, xml.etree.ElementTree as ET
+MODS = {21: "ftp/ftp_version", 23: "telnet/telnet_version", 139: "smb/smb_version",
+        445: "smb/smb_version", 1433: "mssql/mssql_ping", 3306: "mysql/mysql_version",
+        3389: "rdp/rdp_scanner", 5432: "postgres/postgres_version", 5900: "vnc/vnc_none_auth"}
+try:
+    root = ET.fromstring(open(sys.argv[1]).read())
+except Exception:
+    sys.exit(0)
+seen = set()
+for p in root.iter("port"):
+    st = p.find("state")
+    if st is None or st.get("state") != "open":
+        continue
+    n = int(p.get("portid"))
+    if n in MODS and n not in seen:
+        seen.add(n)
+        print(f"{n}\t{MODS[n]}")
+PY_MSF
+  [ -s "$JOB/msf_targets.txt" ] || return 0
+  : > "$JOB/msf.log"
+  while IFS=$'\t' read -r port mod; do
+    [ -n "$mod" ] || continue
+    echo "=== $port $mod ===" >> "$JOB/msf.log"
+    timeout 25s msfconsole -q -x "use auxiliary/scanner/$mod; set RHOSTS $HOST; set RPORT $port; set ConnectTimeout 8; run; exit -y" >> "$JOB/msf.log" 2>&1
+  done < "$JOB/msf_targets.txt"
+}
 
 # Load 1: what the site says about itself. A handful of ordinary requests, redirects not followed.
 printf '%s\n' "$HOST${PORT:+:$PORT}" > "$JOB/hosts.txt"
@@ -301,6 +331,7 @@ ports &
 if [ "$PRIVATE" = 1 ]; then web & weak & paced &
 else { web; paced && weak; } & fi
 wait
+msf_scan   # lab-only: version/weak-config checks on the risky ports nmap found above
 # My lab only: if the site went down meanwhile, nikto was talking to nothing for a while, so run it once more
 if [ "$PRIVATE" = 1 ] && ! grep -q '"outages": 0' "$JOB/pace.json" 2>/dev/null; then [ "$MODE" = quick ] && NIKTO_T=60s; weak; fi
 grep -q '"gave_up": true' "$JOB/pace.json" 2>/dev/null || prove

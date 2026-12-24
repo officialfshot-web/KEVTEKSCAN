@@ -138,6 +138,43 @@ def parse_sqlmap(log_text, base_url):
     return out
 
 
+MSF_SEV = {"vnc_none_auth": "high", "mssql_ping": "low", "rdp_scanner": "low"}
+MSF_NOISE = re.compile(r"Scanned \d+ of \d+ hosts|module execution completed|Unknown datastore option|"
+                        r"Caught exception|Auxiliary failed|Server Information", re.I)
+
+def parse_msf(log_text, host):
+    """log_text is our own labscan.sh output: blocks starting with '=== <port> <module> ==='
+    followed by that module's msfconsole output. Real msfconsole scanner modules report their
+    findings on '[*]' lines shaped 'host - message' (table rows and status noise don't start
+    with a bracket at all, so they're never picked up); '[+]' is used by a few modules for a
+    stronger positive (e.g. vnc_none_auth). No exploit/ modules are ever run; see labscan.sh."""
+    out, seen = [], set()
+    port = mod = None
+    for line in (log_text or "").splitlines():
+        m = re.match(r"=== (\d+) (\S+) ===", line)
+        if m:
+            port, mod = m.group(1), m.group(2)
+            continue
+        m2 = re.match(r"\[(\+|\*)\]\s+(?:\S+\s+-\s+)?(.*)", line)
+        if not m2:
+            continue
+        msg = m2.group(2).strip()
+        if not msg or " => " in line or MSF_NOISE.search(msg):
+            continue
+        name = (mod or "").split("/")[-1]
+        key = (port, msg)
+        if key in seen:
+            continue
+        seen.add(key)
+        sev = MSF_SEV.get(name, "low") if m2.group(1) == "*" else "medium"
+        sev = MSF_SEV.get(name, sev)
+        out.append(dict(sev=sev, check="msf", where=f"{host}:{port}" if port else host,
+                        exposure="unauth" if sev not in ("low",) else "",
+                        what=msg[:160], proof=f"metasploit {name}" if name else "metasploit",
+                        fix="Review this service's exposure and configuration"))
+    return out
+
+
 def parse_dalfox(json_text, base_url):
     # dalfox -f json writes one JSON object per run ({"findings":[...], "meta":{...}});
     # the scan concatenates one such object per target, so read however many are present.
@@ -439,6 +476,8 @@ def parse_all(raw: dict, host: str, base_url: str):
         f += parse_secrets(raw["secrets"], base_url)
     if "wpscan" in raw:
         f += parse_wpscan(raw["wpscan"], base_url)
+    if "msf" in raw:
+        f += parse_msf(raw["msf"], host)
     return triage(f, raw, base_url)[0]
 
 

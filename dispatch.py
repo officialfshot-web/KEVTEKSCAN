@@ -62,7 +62,7 @@ def collect(sid: str) -> dict:
     reader = (
         "import json,os,sys;"
         f"d=os.path.expanduser('~/scan/jobs/{sid}');"
-        "m={'nmap.xml':'nmap','ffuf.json':'ffuf','nikto.json':'nikto','wpscan.json':'wpscan','nuclei.jsonl':'nuclei','subs.json':'subs','sqlmap.log':'sqlmap','dalfox.json':'dalfox','jwt.json':'jwt','secrets.json':'secrets',"
+        "m={'nmap.xml':'nmap','ffuf.json':'ffuf','nikto.json':'nikto','wpscan.json':'wpscan','nuclei.jsonl':'nuclei','subs.json':'subs','sqlmap.log':'sqlmap','msf.log':'msf','dalfox.json':'dalfox','jwt.json':'jwt','secrets.json':'secrets',"
         "'httpx.json':'httpx','whatweb.json':'whatweb','facts.json':'facts','proof.json':'proof',"
         "'ffuf0.json':'ffuf0','ffuf1.json':'ffuf1','pace.json':'pace'};raw={}"
         ";\nfor f,k in m.items():\n p=os.path.join(d,f)\n "
