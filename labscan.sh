@@ -77,9 +77,10 @@ fuzz() {  # <word list> <output>
        -noninteractive -s -of json -o "$2" >/dev/null 2>&1
 }
 paced() {  # the long list, in ~5 s loads. Same idea as TCP: halve the speed when the site struggles, creep back up when it's fine
-  python3 - "$BASE" "$JOB" "$RATE" "$PRIVATE" <<'PY'
+  python3 - "$BASE" "$JOB" "$RATE" "$PRIVATE" "$MODE" "$SPEED" <<'PY'
 import json, os, ssl, subprocess, sys, time, urllib.error, urllib.request
 base, job, top, private = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1"
+quick_lab_speed = sys.argv[5] == "quick" and sys.argv[6] == "1"  # only ease off where completeness was already traded for speed
 words = open(job + "/words.txt", errors="replace").read().split("\n")
 words = [w for w in words if w]
 ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
@@ -102,7 +103,8 @@ def save(name, d):
 
 normal = min([x for x in (ping(), ping(), ping()) if x] or [1.0])
 size, rate, hits, i, retried = top * 5, top, [], 0, False
-pace = {"checks": 0, "planned": len(words), "top": top, "lowest": top, "slowdowns": 0, "outages": 0, "gave_up": False}
+pace = {"checks": 0, "planned": len(words), "top": top, "lowest": top, "slowdowns": 0, "outages": 0, "gave_up": False, "stopped_early": False}
+empty_streak = 0
 while i < len(words):
     load, part = words[i:i + size], f"{job}/part"
     open(part + ".txt", "w").write("\n".join(load) + "\n")
@@ -121,12 +123,19 @@ while i < len(words):
         else:
             retried, rate = True, max(10, rate // 2)
             pace["lowest"] = min(pace["lowest"], rate); continue
-    try: hits += json.load(open(part + ".json"))["results"]
-    except (OSError, ValueError, KeyError): pass
+    try: new_hits = json.load(open(part + ".json"))["results"]
+    except (OSError, ValueError, KeyError): new_hits = []
+    hits += new_hits; empty_streak = empty_streak + 1 if not new_hits else 0
     retried = False; i += size; pace["checks"] = min(i, len(words))
     if t > normal * 4 + 0.3: rate = max(10, rate // 2); pace["slowdowns"] += 1; pace["lowest"] = min(pace["lowest"], rate)
     else: rate = min(top, rate + top // 4)
     save("ffuf1.json", {"results": hits})          # found so far, shown live
+    # The list is already ordered best-odds-first, so two empty loads in a row past the
+    # strongest part of it is a real signal, not a guess - only where quick+lab-speed had
+    # already accepted a shallower pass anyway.
+    if quick_lab_speed and empty_streak >= 2 and pace["checks"] >= len(words) * 0.4:
+        pace["stopped_early"] = True
+        break
 save("pace.json", pace); save("ffuf.json", {"results": hits})
 for x in ("txt", "json"):
     try: os.remove(f"{job}/part.{x}")
@@ -372,6 +381,68 @@ if u.scheme == "https":
 json.dump(f, open(out + ".tmp", "w")); os.replace(out + ".tmp", out)
 PY
 wait
+
+# Reorder the long list so the names worth checking most come first - same hand-set-bits-to-
+# probability idea as analyse.py's verdicts, not a learned model. A plain name keeps its spot
+# in the list; a name that looks sensitive, or matches what Load 1 learned this site runs,
+# moves up. The list is the same length - this changes the order real finds turn up in, and
+# (quick lab-speed scans only, see paced()) how soon it's willing to stop early.
+python3 - "$JOB" <<'PY'
+import difflib, json, re, sys
+job = sys.argv[1]
+words = [w for w in open(job + "/words.txt", errors="replace").read().split("\n") if w]
+
+def prob(bits): return 1 / (1 + 2 ** -bits)   # analyse.py's certainty formula, reused for ranking
+
+HIGH = [  # a name that looks like this is worth trying early, whatever else is true
+    (r"\.env(\.|$)|\.git/|\.svn/|\.aws/|\.ssh/|id_rsa|\.npmrc|\.htpasswd", 4),
+    (r"\.(sql|sqlite3?|db)(\.|$)|dump|backup|\.bak$|\.old$", 3),
+    (r"\.(zip|tar|gz|tgz|7z|rar)$", 2.5),
+    (r"config|settings|secret|credential", 2.5),
+    (r"admin|dashboard|manage|console|phpmyadmin|adminer", 2),
+    (r"\.(pem|key|log|ya?ml)$|debug|actuator", 1.5),
+]
+FUZZY_ANCHORS = ["config", "backup", "admin", "secret", "database", "wp-config", "credentials"]
+TECH_BOOST = [  # what Load 1 saw this site running -> which names become more likely
+    (r"wordpress", r"wp-|wordpress", 2),
+    (r"drupal", r"drupal|sites/default/settings", 2),
+    (r"laravel|php", r"\.env|storage/|artisan", 1),
+    (r"iis|asp\.net", r"\.config$|\.asax$|web\.config", 1),
+]
+
+def flatten(x):
+    if isinstance(x, dict): return " ".join(flatten(v) for v in x.values())
+    if isinstance(x, list): return " ".join(flatten(v) for v in x)
+    return str(x) if isinstance(x, (str, int, float)) else ""
+
+tech = ""
+for fn in ("httpx.json", "facts.json"):
+    try:
+        text = open(f"{job}/{fn}", errors="replace").read().strip()
+        tech += " " + flatten(json.loads(text.splitlines()[0] if "\n" in text else text))
+    except Exception:
+        pass
+tech = tech.lower()
+
+def score(w):
+    lw, bits = w.lower(), 0.0
+    for rx, b in HIGH:
+        if re.search(rx, lw):
+            bits = b
+            break
+    if not bits:
+        for a in FUZZY_ANCHORS:
+            if difflib.SequenceMatcher(None, lw, a).ratio() >= 0.72:
+                bits = 1.0
+                break
+    for trx, wrx, b in TECH_BOOST:
+        if re.search(trx, tech) and re.search(wrx, lw):
+            bits += b
+    return prob(bits)
+
+words.sort(key=score, reverse=True)   # stable: ties (the vast majority) keep their original order
+open(job + "/words.txt", "w").write("\n".join(words) + "\n")
+PY
 
 # Load 2: the serious files, about a second
 fuzz "$JOB/first.txt" "$JOB/ffuf0.json"
